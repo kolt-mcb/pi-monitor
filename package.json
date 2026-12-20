@@ -24,6 +24,12 @@
     "background",
     "websocket"
   ],
+  "files": [
+    "monitor.ts",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
   "pi": {
     "extensions": [
       "./monitor.ts"
