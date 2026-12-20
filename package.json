@@ -1,0 +1,45 @@
+{
+  "name": "@koltmcbride/pi-monitor",
+  "version": "0.1.0",
+  "description": "A pi coding-agent extension that watches a command or WebSocket in the background and feeds each event back to the agent (Claude Code-style Monitor tool)",
+  "type": "module",
+  "license": "MIT",
+  "author": "Kolt McBride",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kolt-mcb/pi-monitor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kolt-mcb/pi-monitor/issues"
+  },
+  "homepage": "https://github.com/kolt-mcb/pi-monitor#readme",
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "monitor",
+    "background",
+    "websocket"
+  ],
+  "pi": {
+    "extensions": [
+      "./monitor.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "tsx": "^4.22.3",
+    "typescript": "^6.0.3"
+  }
+}
