@@ -1,0 +1,124 @@
+{
+  "at": "2026-12-20T20:07:03.957Z",
+  "node": "v22.23.3",
+  "results": [
+    {
+      "name": "latency",
+      "pass": true,
+      "metrics": {
+        "lines": 40,
+        "p50": "147 ms",
+        "p95": "303 ms",
+        "max": "303 ms",
+        "batches": 20,
+        "wall": "6216 ms"
+      },
+      "note": "line printed → event emitted (300 ms batch window); pass if p95 < 500 ms"
+    },
+    {
+      "name": "latency-fast",
+      "pass": true,
+      "metrics": {
+        "lines": 40,
+        "p50": "27 ms",
+        "p95": "27 ms"
+      },
+      "note": "batchMs 25; pass if p95 < 100 ms"
+    },
+    {
+      "name": "throughput",
+      "pass": true,
+      "metrics": {
+        "lines": 1000000,
+        "wall": "52 ms",
+        "lines/s": 19409947,
+        "notifications": 1,
+        "kept/dropped": "100/999900",
+        "peak RSS Δ": "8.1 MiB"
+      },
+      "note": "every line counted; last line kept; ≤1 notification per batch window; RSS growth < 200 MiB"
+    },
+    {
+      "name": "long-lines",
+      "pass": true,
+      "metrics": {
+        "lines": 3,
+        "input line": "5,000,000 chars",
+        "delivered max": "2021 chars"
+      }
+    },
+    {
+      "name": "concurrency",
+      "pass": true,
+      "metrics": {
+        "watches": 50,
+        "complete watches": 50,
+        "wall": "285 ms"
+      }
+    },
+    {
+      "name": "stop-cleanup",
+      "pass": true,
+      "metrics": {
+        "procs before": 4,
+        "procs after": 0,
+        "stop pipeline": "24 ms",
+        "stop nested": "28 ms",
+        "stop TERM-ignoring": "525 ms"
+      },
+      "note": "TERM-ignoring child gets SIGKILL after the grace period (500 ms here, 3 s default)"
+    },
+    {
+      "name": "deadline",
+      "pass": true,
+      "metrics": {
+        "requested": "500 ms",
+        "ended after": "500 ms",
+        "reason": "timeout"
+      }
+    },
+    {
+      "name": "shutdown-orphans",
+      "pass": true,
+      "metrics": {
+        "procs before": 10,
+        "procs after": 0
+      }
+    },
+    {
+      "name": "ws-throughput",
+      "pass": true,
+      "metrics": {
+        "messages": 20001,
+        "wall": "131 ms",
+        "msgs/s": 152852,
+        "kept/dropped": "100/19901",
+        "end": "close code 4000, reason: done"
+      }
+    },
+    {
+      "name": "ws-oversize",
+      "pass": true,
+      "metrics": {
+        "end": "a message exceeded the 1 MiB limit; subscribe to a filtered feed if one exists"
+      }
+    },
+    {
+      "name": "ws-stuck-close",
+      "pass": true,
+      "metrics": {
+        "connection freed after": "1000 ms"
+      },
+      "note": "server never answers close; client must terminate (1 s grace)"
+    },
+    {
+      "name": "ws-refused",
+      "pass": true,
+      "metrics": {
+        "reason": "error",
+        "detail": "could not connect: connect ECONNREFUSED 127.0.0.1:1",
+        "after": "0.7 ms"
+      }
+    }
+  ]
+}

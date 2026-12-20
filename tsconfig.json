@@ -14,5 +14,5 @@
     "noEmit": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["monitor.ts", "src/**/*.ts", "test/**/*.ts"]
+  "include": ["monitor.ts", "src/**/*.ts", "test/**/*.ts", "bench/**/*.ts"]
 }

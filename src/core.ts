@@ -13,6 +13,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import WsClient from "ws";
 
 export const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 export const MAX_TIMEOUT_MS = 30 * 60_000;
@@ -21,7 +22,11 @@ export const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
 export interface MonitorOptions {
 	/** How long to collect lines before flushing a batch. */
 	batchMs?: number;
-	/** Most lines kept per batch; the rest are counted and reported as dropped. */
+	/**
+	 * Most lines kept per batch. When a batch overflows, the first half and the
+	 * most recent half are kept and the middle is counted as dropped, so the
+	 * latest state is never lost.
+	 */
 	maxLinesPerBatch?: number;
 	/** Longest line kept, in characters; longer lines are cut. */
 	maxLineChars?: number;
@@ -50,7 +55,10 @@ export interface MonitorEvent {
 	/** "output": a batch of lines. "end": the watch is over. */
 	type: "output" | "end";
 	lines: string[];
+	/** Lines dropped from the middle of this batch. */
 	dropped: number;
+	/** When dropped > 0: index in `lines` where the gap sits. */
+	gapAt?: number;
 	reason?: MonitorEndReason;
 	/** Human-readable detail for an end event (exit code, close code, error). */
 	detail?: string;
@@ -68,11 +76,14 @@ export interface MonitorInfo {
 
 interface Watch extends MonitorInfo {
 	pending: string[];
+	/** Ring buffer of the most recent lines once `pending` (the head) is full. */
+	tail: string[];
+	tailPos: number;
 	droppedPending: number;
 	flushTimer?: NodeJS.Timeout;
 	deadlineTimer?: NodeJS.Timeout;
 	child?: ChildProcess;
-	socket?: WebSocket;
+	socket?: WsClient;
 	ended: boolean;
 	partial: { stdout: string; stderr: string };
 }
@@ -159,6 +170,8 @@ export class MonitorManager {
 			persistent,
 			eventCount: 0,
 			pending: [],
+			tail: [],
+			tailPos: 0,
 			droppedPending: 0,
 			ended: false,
 			partial: { stdout: "", stderr: "" },
@@ -185,6 +198,23 @@ export class MonitorManager {
 		if (!watch) return false;
 		this.finish(watch, "stopped", "stopped on request");
 		return true;
+	}
+
+	/**
+	 * Last resort for process exit: SIGKILL every command's process group,
+	 * synchronously. Watches are spawned detached, so without this they would
+	 * outlive a pi that is killed or crashes.
+	 */
+	killAllSync(): void {
+		for (const watch of this.watches.values()) {
+			const pid = watch.child?.pid;
+			if (!pid) continue;
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				/* already gone */
+			}
+		}
 	}
 
 	/** Stop everything, silently (no end events). Used on session shutdown. */
@@ -232,44 +262,42 @@ export class MonitorManager {
 	}
 
 	private startWs(watch: Watch, url: string, protocols?: string[]): void {
-		let socket: WebSocket;
+		let socket: WsClient;
 		try {
-			socket = protocols?.length ? new WebSocket(url, protocols) : new WebSocket(url);
+			socket = new WsClient(url, protocols?.length ? protocols : undefined, {
+				maxPayload: MAX_WS_MESSAGE_BYTES,
+				handshakeTimeout: 15_000,
+			});
 		} catch (e) {
 			this.finish(watch, "error", `could not open WebSocket: ${(e as Error).message}`);
 			return;
 		}
-		socket.binaryType = "arraybuffer";
 		watch.socket = socket;
 		let errored: string | undefined;
 
-		socket.addEventListener("message", (ev: MessageEvent) => {
+		socket.on("message", (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
 			if (watch.ended) return;
-			const data = ev.data as unknown;
-			if (typeof data === "string") {
-				const bytes = Buffer.byteLength(data, "utf8");
-				if (bytes > MAX_WS_MESSAGE_BYTES) {
-					this.finish(watch, "error", `message of ${bytes} bytes exceeds the 1 MiB limit; subscribe to a filtered feed if one exists`);
-					return;
-				}
-				// One message is one event even when it spans lines.
-				this.push(watch, data);
-			} else {
-				const size = data instanceof ArrayBuffer ? data.byteLength : (data as Blob).size ?? 0;
-				if (size > MAX_WS_MESSAGE_BYTES) {
-					this.finish(watch, "error", `message of ${size} bytes exceeds the 1 MiB limit`);
-					return;
-				}
-				this.push(watch, `[binary frame, ${size} bytes]`);
+			const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+			// One text message is one event even when it spans lines.
+			this.push(watch, isBinary ? `[binary frame, ${buf.length} bytes]` : buf.toString("utf8"));
+		});
+		socket.on("error", (err: Error & { code?: string }) => {
+			if (watch.ended) return;
+			if (err.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH") {
+				this.finish(watch, "error", "a message exceeded the 1 MiB limit; subscribe to a filtered feed if one exists");
+				return;
 			}
+			errored = err.message || "WebSocket error";
+			// Normally close follows; if the connection never opened it may not.
+			setTimeout(() => {
+				if (!watch.ended) this.finish(watch, "error", `could not connect: ${errored}`);
+			}, 100);
 		});
-		socket.addEventListener("error", (ev: Event) => {
-			errored = (ev as ErrorEvent).message || "WebSocket error";
-		});
-		socket.addEventListener("close", (ev: CloseEvent) => {
+		socket.on("close", (code: number, reason: Buffer) => {
 			if (watch.ended) return;
-			const why = ev.reason ? `, reason: ${ev.reason}` : "";
-			this.finish(watch, errored && ev.code === 1006 ? "error" : "closed", `${errored ? `${errored}; ` : ""}close code ${ev.code}${why}`);
+			const why = reason?.length ? `, reason: ${reason.toString()}` : "";
+			if (errored) this.finish(watch, "error", `could not connect: ${errored}`);
+			else this.finish(watch, "closed", `close code ${code}${why}`);
 		});
 	}
 
@@ -277,8 +305,15 @@ export class MonitorManager {
 
 	private push(watch: Watch, line: string): void {
 		const cut = line.length > this.maxLineChars ? `${line.slice(0, this.maxLineChars)}… [${line.length - this.maxLineChars} chars cut]` : line;
-		if (watch.pending.length < this.maxLines) watch.pending.push(cut);
-		else watch.droppedPending++;
+		const headMax = Math.ceil(this.maxLines / 2);
+		const tailMax = this.maxLines - headMax;
+		if (watch.pending.length < headMax) watch.pending.push(cut);
+		else if (watch.tail.length < tailMax) watch.tail.push(cut);
+		else if (tailMax > 0) {
+			watch.tail[watch.tailPos] = cut; // overwrite the oldest tail line
+			watch.tailPos = (watch.tailPos + 1) % tailMax;
+			watch.droppedPending++;
+		} else watch.droppedPending++;
 		if (!watch.flushTimer) {
 			watch.flushTimer = setTimeout(() => this.flush(watch), this.batchMs);
 		}
@@ -288,12 +323,16 @@ export class MonitorManager {
 		if (watch.flushTimer) clearTimeout(watch.flushTimer);
 		watch.flushTimer = undefined;
 		if (!watch.pending.length && !watch.droppedPending) return;
-		const lines = watch.pending;
+		const tail = watch.tail.slice(watch.tailPos).concat(watch.tail.slice(0, watch.tailPos));
+		const lines = watch.pending.concat(tail);
 		const dropped = watch.droppedPending;
+		const gapAt = dropped ? watch.pending.length : undefined;
 		watch.pending = [];
+		watch.tail = [];
+		watch.tailPos = 0;
 		watch.droppedPending = 0;
 		watch.eventCount += lines.length + dropped;
-		this.onEvent({ id: watch.id, description: watch.description, type: "output", lines, dropped });
+		this.onEvent({ id: watch.id, description: watch.description, type: "output", lines, dropped, gapAt });
 	}
 
 	private finish(watch: Watch, reason: MonitorEndReason, detail?: string, silent = false): void {
@@ -308,11 +347,18 @@ export class MonitorManager {
 		if (watch.child && watch.child.exitCode === null && watch.child.signalCode === null) {
 			this.killGroup(watch.child);
 		}
-		if (watch.socket && watch.socket.readyState < 2) {
+		if (watch.socket) {
+			const socket = watch.socket;
 			try {
-				watch.socket.close(1000, "monitor ended");
+				if (socket.readyState === WsClient.OPEN) socket.close(1000, "monitor ended");
+				else if (socket.readyState === WsClient.CONNECTING) socket.terminate();
 			} catch {
 				/* ignore */
+			}
+			// A server that never answers the close handshake would hold the
+			// connection (and pi's event loop) open: cut it after a grace period.
+			if (socket.readyState !== WsClient.CLOSED) {
+				setTimeout(() => socket.terminate(), 1000);
 			}
 		}
 
@@ -343,13 +389,56 @@ export class MonitorManager {
 	}
 }
 
+/**
+ * Coalesce queued events into at most one output event per monitor (plus its
+ * end event), keeping the same head + tail line budget as a single batch. Used
+ * when events pile up while the agent is busy, so they reach it as one message
+ * instead of one model request per batch.
+ */
+export function mergeEvents(events: MonitorEvent[], maxLines = 100): MonitorEvent[] {
+	const order: string[] = [];
+	const outputs = new Map<string, MonitorEvent[]>();
+	const ends = new Map<string, MonitorEvent>();
+	for (const e of events) {
+		if (!order.includes(e.id)) order.push(e.id);
+		if (e.type === "end") ends.set(e.id, e);
+		else outputs.set(e.id, [...(outputs.get(e.id) ?? []), e]);
+	}
+	const out: MonitorEvent[] = [];
+	for (const id of order) {
+		const outs = outputs.get(id);
+		if (outs?.length) {
+			if (outs.length === 1) out.push(outs[0]);
+			else {
+				const all = outs.flatMap((e) => e.lines);
+				let dropped = outs.reduce((n, e) => n + e.dropped, 0);
+				let lines = all;
+				let gapAt: number | undefined;
+				const headMax = Math.ceil(maxLines / 2);
+				if (dropped || all.length > maxLines) {
+					const head = all.slice(0, Math.min(headMax, all.length));
+					const tail = all.length > headMax ? all.slice(Math.max(headMax, all.length - (maxLines - headMax))) : [];
+					dropped += all.length - head.length - tail.length;
+					lines = head.concat(tail);
+					gapAt = head.length;
+				}
+				out.push({ id, description: outs[0].description, type: "output", lines, dropped, gapAt: dropped ? gapAt : undefined });
+			}
+		}
+		const end = ends.get(id);
+		if (end) out.push(end);
+	}
+	return out;
+}
+
 /** Render an event as the text the agent sees. */
 export function formatEvent(e: MonitorEvent): string {
 	const head = `[monitor ${e.id} · ${e.description}]`;
 	if (e.type === "output") {
-		const body = e.lines.join("\n");
-		const more = e.dropped ? `\n… ${e.dropped} more line(s) dropped (output is too chatty; consider filtering with grep)` : "";
-		return `${head}\n${body}${more}`;
+		if (!e.dropped) return `${head}\n${e.lines.join("\n")}`;
+		const at = e.gapAt ?? e.lines.length;
+		const gap = `… ${e.dropped} line(s) dropped (output is too chatty; consider filtering with grep) …`;
+		return `${head}\n${[...e.lines.slice(0, at), gap, ...e.lines.slice(at)].join("\n")}`;
 	}
 	const why: Record<MonitorEndReason, string> = {
 		exited: "The command finished",

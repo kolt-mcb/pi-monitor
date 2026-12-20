@@ -20,19 +20,22 @@
  * resume or fork.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CustomMessageEntryDraft, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	DEFAULT_TIMEOUT_MS,
 	MAX_TIMEOUT_MS,
 	MonitorManager,
 	formatEvent,
+	mergeEvents,
 	type MonitorEvent,
 	type MonitorInfo,
 } from "./src/core";
 
 const CUSTOM_TYPE = "monitor";
 const STATUS_KEY = "monitor";
+/** In print/json mode pi exits once the agent settles, so watches are capped like Claude Code's -p. */
+const HEADLESS_MAX_MS = 10 * 60_000;
 
 function describeInfo(m: MonitorInfo): string {
 	const src = m.source.kind === "command" ? `$ ${m.source.command}` : `ws ${m.source.url}`;
@@ -45,6 +48,22 @@ function describeInfo(m: MonitorInfo): string {
 export default function (pi: ExtensionAPI) {
 	let ui: ExtensionContext["ui"] | undefined;
 	let hasUI = false;
+	// print/json mode: pi exits as soon as the agent settles, so while watches run
+	// we hold the run open at agent_before_settle and continue it with events.
+	let headless = false;
+
+	// Delivery. pi hands queued steer messages to the model one per request, so
+	// sending one message per batch while the agent is busy builds a backlog that
+	// drains a request at a time (and keeps arriving after a watch is stopped).
+	// Instead events wait in this outbox and go out as ONE message: at the next
+	// turn boundary while busy, or right away (waking the agent) while idle.
+	let outbox: MonitorEvent[] = [];
+	let busy = false;
+	let aborted = false; // the user pressed Esc: don't wake the agent until they prompt again
+	let wake: (() => void) | undefined;
+	let release: (() => void) | undefined; // ends a headless hold early (abort, signal)
+	let runSignal: AbortSignal | undefined; // ctx.signal is unset in agent_before_settle
+	let flushQueued = false;
 
 	const updateStatus = () => {
 		if (!hasUI || !ui) return;
@@ -52,24 +71,69 @@ export default function (pi: ExtensionAPI) {
 		ui.setStatus(STATUS_KEY, n ? `👁 ${n} monitor${n === 1 ? "" : "s"}` : undefined);
 	};
 
+	const drain = (): CustomMessageEntryDraft | undefined => {
+		if (!outbox.length) return undefined;
+		const events = mergeEvents(outbox);
+		outbox = [];
+		return {
+			type: "custom_message",
+			customType: CUSTOM_TYPE,
+			content: events.map(formatEvent).join("\n\n"),
+			display: true,
+			details: { events },
+		};
+	};
+
+	const flushIfIdle = () => {
+		if (flushQueued) return;
+		flushQueued = true;
+		// Next tick: lets a burst of events from several watches go out together.
+		setTimeout(() => {
+			flushQueued = false;
+			if (busy) return;
+			const msg = drain();
+			if (!msg) return;
+			try {
+				pi.sendMessage(
+					{ customType: msg.customType, content: msg.content, display: msg.display, details: msg.details },
+					aborted ? { deliverAs: "nextTurn" } : { triggerTurn: true, deliverAs: "steer" },
+				);
+			} catch {
+				// Session is going away; nothing to deliver to.
+			}
+		}, 0);
+	};
+
 	const deliver = (event: MonitorEvent) => {
-		// A watch the agent stopped itself needs no notice: the tool result said so.
-		if (event.type === "end" && event.reason === "stopped") {
-			updateStatus();
-			return;
-		}
-		try {
-			pi.sendMessage(
-				{ customType: CUSTOM_TYPE, content: formatEvent(event), display: true, details: event },
-				{ triggerTurn: true, deliverAs: "steer" },
-			);
-		} catch {
-			// Session is going away; nothing to deliver to.
-		}
 		if (event.type === "end") updateStatus();
+		// A watch the agent stopped itself needs no notice: the tool result said so.
+		if (event.type === "end" && event.reason === "stopped") return;
+		outbox.push(event);
+		wake?.();
+		if (!busy) flushIfIdle();
 	};
 
 	const manager = new MonitorManager(deliver);
+
+	const stopWatch = (id: string) => {
+		const ok = manager.stop(id);
+		// Drop anything still queued from it: nothing arrives after a stop.
+		outbox = outbox.filter((e) => e.id !== id);
+		updateStatus();
+		return ok;
+	};
+
+	// Watches are detached process groups; make sure they die with pi.
+	const onExit = () => manager.killAllSync();
+	process.on("exit", onExit);
+	// Headless: pi's shutdown first aborts the run and waits for it, and the run
+	// may be parked in our hold. On a shutdown signal, kill the watches and let go.
+	const onSignal = () => {
+		manager.killAllSync();
+		manager.stopAll();
+		release?.();
+	};
+	const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const;
 
 	pi.registerTool({
 		name: "Monitor",
@@ -85,6 +149,7 @@ export default function (pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use Monitor instead of a blocking bash call or a sleep loop when waiting on something that changes over time: tailing a log for errors, polling CI or a PR, watching a directory, or following a long-running script.",
 			"When using Monitor, write the command so it prints only lines worth reacting to (e.g. `tail -F app.log | grep --line-buffered -i error`, or a poll loop that prints only on state change). Every printed line becomes a notification, so use `grep --line-buffered` or `stdbuf -oL` to avoid block buffering.",
+			"After starting a Monitor, end your turn or carry on with other work. Do not sleep, poll or re-read files in bash to wait for it: its notifications wake you as soon as something is printed.",
 			"When a Monitor watch is no longer needed, stop it with MonitorStop.",
 		],
 		parameters: Type.Object({
@@ -113,13 +178,21 @@ export default function (pi: ExtensionAPI) {
 			if (params.command && params.ws) throw new Error("Pass either command or ws, not both.");
 			if (!params.command && !params.ws) throw new Error("Pass a command or a ws object.");
 
+			let timeoutMs = params.timeout_ms;
+			let persistent = params.persistent;
+			let capped = "";
+			if (headless && (persistent || (timeoutMs ?? DEFAULT_TIMEOUT_MS) > HEADLESS_MAX_MS)) {
+				timeoutMs = Math.min(timeoutMs ?? HEADLESS_MAX_MS, HEADLESS_MAX_MS);
+				persistent = false;
+				capped = ` Non-interactive run: the deadline is capped at ${HEADLESS_MAX_MS / 60000} min.`;
+			}
 			const info = manager.start({
 				source: params.command
 					? { kind: "command", command: params.command, cwd: ctx.cwd }
 					: { kind: "ws", url: params.ws!.url, protocols: params.ws!.protocols },
 				description: params.description,
-				timeoutMs: params.timeout_ms,
-				persistent: params.persistent,
+				timeoutMs,
+				persistent,
 			});
 			updateStatus();
 
@@ -130,7 +203,7 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Started monitor ${info.id} (${info.description}). Events will arrive as notifications; you do not need to wait for them. ${until}`,
+						text: `Started monitor ${info.id} (${info.description}). Events will arrive as notifications that wake you — end your turn or continue other work; do not sleep in bash to wait. ${until}${capped}`,
 					},
 				],
 				details: { id: info.id },
@@ -145,7 +218,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Stop a running Monitor watch",
 		parameters: Type.Object({ id: Type.String({ description: "Monitor id returned by Monitor" }) }),
 		async execute(_id, params) {
-			if (!manager.stop(params.id)) {
+			if (!stopWatch(params.id)) {
 				const running = manager.list().map((m) => m.id);
 				throw new Error(`No running monitor ${params.id}. Running: ${running.length ? running.join(", ") : "none"}.`);
 			}
@@ -175,7 +248,7 @@ export default function (pi: ExtensionAPI) {
 			if (verb === "stop") {
 				if (!target) return ctx.ui.notify("Usage: /monitor stop <id|all>", "warning");
 				const ids = target === "all" ? manager.list().map((m) => m.id) : [target];
-				const stopped = ids.filter((id) => manager.stop(id));
+				const stopped = ids.filter((id) => stopWatch(id));
 				updateStatus();
 				if (!stopped.length) return ctx.ui.notify(`No running monitor ${target}`, "warning");
 				ctx.ui.notify(`Stopped ${stopped.join(", ")}`, "info");
@@ -194,11 +267,65 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		ui = ctx.ui;
 		hasUI = ctx.hasUI;
+		headless = ctx.mode === "print" || ctx.mode === "json";
+		if (headless) for (const sig of SIGNALS) process.on(sig, onSignal);
 		updateStatus();
+	});
+
+	pi.on("agent_start", async (_event, ctx) => {
+		busy = true;
+		aborted = false;
+		runSignal = ctx.signal ?? runSignal;
+	});
+
+	pi.on("agent_settled", async (event) => {
+		busy = false;
+		if (event.aborted) aborted = true;
+		flushIfIdle();
+	});
+
+	// While busy: hand everything queued to the model as one message per turn.
+	pi.on("turn_end", async (event, ctx) => {
+		runSignal = ctx.signal ?? runSignal;
+		if (event.outcome !== "completed") return;
+		const msg = drain();
+		if (!msg) return;
+		return { entries: [...event.entries, msg], continue: true };
+	});
+
+	pi.on("agent_before_settle", async (event, ctx) => {
+		if (event.outcome === "aborted") return;
+		// Headless: pi exits once this run settles, so wait for the next event
+		// while any watch is still running.
+		if (headless && !outbox.length && manager.size > 0) {
+			const signal = ctx.signal ?? runSignal;
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					wake = undefined;
+					release = undefined;
+					signal?.removeEventListener("abort", done);
+					resolve();
+				};
+				release = done;
+				wake = () => {
+					if (outbox.length || manager.size === 0) setTimeout(done, 50); // let a burst land
+				};
+				signal?.addEventListener("abort", done);
+				if (signal?.aborted) done();
+			});
+		}
+		const msg = drain();
+		if (!msg) return;
+		return { entries: [...event.entries, msg], continue: true };
 	});
 
 	pi.on("session_shutdown", async () => {
 		manager.stopAll();
+		outbox = [];
+		wake = undefined;
+		process.off("exit", onExit);
+		for (const sig of SIGNALS) process.off(sig, onSignal);
+		release?.();
 		if (hasUI) ui?.setStatus(STATUS_KEY, undefined);
 		ui = undefined;
 	});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { MonitorManager, clampTimeout, formatEvent, validateWs, type MonitorEvent } from "../src/core";
+import { MonitorManager, clampTimeout, formatEvent, mergeEvents, validateWs, type MonitorEvent } from "../src/core";
 
 function collect(opts = {}) {
 	const events: MonitorEvent[] = [];
@@ -62,7 +62,10 @@ test("chatty output is capped per batch", async () => {
 	const total = out.reduce((n, e) => n + e.lines.length + e.dropped, 0);
 	assert.equal(total, 500);
 	assert.ok(out.every((e) => e.lines.length <= 10));
-	assert.match(formatEvent(out[0]), /more line\(s\) dropped/);
+	const last = out.at(-1)!;
+	assert.equal(last.lines.at(-1), "500", "most recent line is kept");
+	assert.equal(out[0].lines[0], "1", "first line is kept");
+	assert.match(formatEvent(out[0]), /line\(s\) dropped/);
 });
 
 test("stopAll is silent", async () => {
@@ -72,6 +75,14 @@ test("stopAll is silent", async () => {
 	await new Promise((r) => setTimeout(r, 100));
 	assert.equal(events.length, 0);
 	assert.equal(m.size, 0);
+});
+
+test("refused WebSocket ends the watch instead of hanging", async () => {
+	const { m, events, ended } = collect();
+	m.start({ source: { kind: "ws", url: "ws://127.0.0.1:1/" }, description: "refused" });
+	await ended;
+	assert.equal(events.at(-1)!.reason, "error");
+	assert.match(events.at(-1)!.detail!, /could not connect/);
 });
 
 test("ws validation", () => {
@@ -111,4 +122,31 @@ test("websocket text and binary messages become events; close ends the watch", a
 	assert.deepEqual(lines, ["hello\nworld", "[binary frame, 12 bytes]"]);
 	assert.equal(events.at(-1)!.reason, "closed");
 	assert.match(events.at(-1)!.detail!, /4001/);
+});
+
+test("mergeEvents coalesces per monitor, keeps head + tail, keeps end events", () => {
+	const out = (id: string, lines: string[], dropped = 0): MonitorEvent => ({ id, description: id, type: "output", lines, dropped });
+	const merged = mergeEvents(
+		[
+			out("a", ["a1", "a2"]),
+			out("b", ["b1"]),
+			out("a", ["a3"]),
+			{ id: "a", description: "a", type: "end", lines: [], dropped: 0, reason: "exited", detail: "exit code 0" },
+		],
+		10,
+	);
+	assert.deepEqual(merged.map((e) => [e.id, e.type, e.lines.join(",")]), [
+		["a", "output", "a1,a2,a3"],
+		["a", "end", ""],
+		["b", "output", "b1"],
+	]);
+
+	const many = Array.from({ length: 30 }, (_, i) => out("x", Array.from({ length: 10 }, (_, j) => `L${i * 10 + j + 1}`), 5));
+	const [m] = mergeEvents(many, 10);
+	assert.equal(m.lines.length, 10);
+	assert.equal(m.lines[0], "L1");
+	assert.equal(m.lines.at(-1), "L300");
+	assert.equal(m.dropped, 30 * 5 + 290);
+	assert.equal(m.gapAt, 5);
+	assert.match(formatEvent(m), /L5\n… 440 line\(s\) dropped.*…\nL296/);
 });
